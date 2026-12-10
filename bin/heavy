@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Run CPU-heavy commands through a machine-wide queue.
+
+  heavy <command...>   wait for a free slot, then run the command at low priority
+  heavy status         show active claims
+
+Env: HEAVY_SLOTS (default 2), HEAVY_NICE (default 10).
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+ROOT = os.path.expanduser("~/.cache/heavy")
+SLOTS = int(os.environ.get("HEAVY_SLOTS", "2"))
+WAIT_DIR = os.path.join(ROOT, "waiting")
+NICE = int(os.environ.get("HEAVY_NICE", "10"))
+
+
+def lock_path(i):
+    return os.path.join(ROOT, f"slot-{i}.lock")
+
+
+def claim_path(i):
+    return os.path.join(ROOT, f"slot-{i}.json")
+
+
+def try_acquire():
+    for i in range(SLOTS):
+        fd = os.open(lock_path(i), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return i, fd
+        except BlockingIOError:
+            os.close(fd)
+    return None, None
+
+
+def is_held(i):
+    if not os.path.exists(lock_path(i)):
+        return False
+    fd = os.open(lock_path(i), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def short(cmd, width=110):
+    cmd = " ".join(cmd.split())
+    return cmd if len(cmd) <= width else cmd[: width - 1] + "…"
+
+
+def status():
+    now = time.time()
+    active = 0
+    for i in range(SLOTS):
+        if not is_held(i):
+            print(f"slot {i}: free")
+            continue
+        active += 1
+        try:
+            with open(claim_path(i)) as f:
+                c = json.load(f)
+            mins = int((now - c["started_epoch"]) // 60)
+            print(f"slot {i}: pid {c['pid']} · {mins}m · {c['cwd']}")
+            print(f"         {short(c['command'])}")
+            if c.get("session"):
+                print(f"         session {c['session']}")
+        except (OSError, ValueError, KeyError):
+            print(f"slot {i}: held (no claim info)")
+    print(f"{active}/{SLOTS} slots in use")
+
+    waiting = []
+    for name in os.listdir(WAIT_DIR) if os.path.isdir(WAIT_DIR) else []:
+        path = os.path.join(WAIT_DIR, name)
+        try:
+            with open(path) as f:
+                w = json.load(f)
+            os.kill(w["pid"], 0)
+            waiting.append(w)
+        except ProcessLookupError:
+            os.remove(path)
+        except (OSError, ValueError, KeyError):
+            pass
+    print(f"{len(waiting)} waiting")
+    for w in sorted(waiting, key=lambda w: w["started_epoch"]):
+        secs = int(now - w["started_epoch"])
+        print(f"  pid {w['pid']} · waiting {secs}s · {w['cwd']}")
+        print(f"         {short(w['command'])}")
+
+
+LAUNCHERS = {"pnpm", "npx", "bunx", "yarn", "bun", "npm"}
+FILE_TOOLS = {"biome", "prettier", "eslint", "oxlint"}
+SCRIPT_TOOLS = {"tsx", "node", "ts-node", "git"}
+VALUE_FLAGS = {"-t", "--testNamePattern", "--project", "-c", "--config",
+               "--reporter", "--root", "--dir", "--filter", "-F", "-C"}
+
+
+def positionals(tokens):
+    out, skip = [], False
+    for t in tokens:
+        if skip:
+            skip = False
+        elif t in VALUE_FLAGS:
+            skip = True
+        elif not t.startswith("-"):
+            out.append(t)
+    return out
+
+
+def is_quick(args):
+    """Small, targeted commands that should not wait for a slot."""
+    rest = list(args)
+    # Peel off package-manager launchers: `pnpm --filter=x exec vitest ...`
+    while rest and os.path.basename(rest[0]) in LAUNCHERS:
+        rest = rest[1:]
+        while rest and (rest[0].startswith("-") or rest[0] == "exec"):
+            flag = rest.pop(0)
+            if flag in VALUE_FLAGS and rest:
+                rest.pop(0)
+    if not rest:
+        return False
+    tool, tail = os.path.basename(rest[0]), rest[1:]
+    if tool in SCRIPT_TOOLS:
+        return True
+    if tool in FILE_TOOLS:
+        targets = [p for p in positionals(tail) if p not in (".", "./", "check", "format", "lint")]
+        return bool(targets)
+    if tool == "vitest" and tail[:1] == ["run"]:
+        return 1 <= len(positionals(tail[1:])) <= 2
+    return False
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    os.makedirs(ROOT, exist_ok=True)
+    if args == ["status"]:
+        status()
+        return 0
+
+    # Nested calls and quick commands run immediately without a slot.
+    if os.environ.get("HEAVY_ACTIVE") or is_quick(args):
+        try:
+            os.nice(NICE)
+        except OSError:
+            pass
+        os.execvp(args[0], args)
+
+    slot, fd = try_acquire()
+    if slot is None:
+        print(f"[heavy] all {SLOTS} slots busy, waiting… (run `heavy status`)", file=sys.stderr)
+        os.makedirs(WAIT_DIR, exist_ok=True)
+        wait_file = os.path.join(WAIT_DIR, f"{os.getpid()}.json")
+        with open(wait_file, "w") as f:
+            json.dump({
+                "pid": os.getpid(),
+                "cwd": os.getcwd(),
+                "command": " ".join(args),
+                "started_epoch": time.time(),
+            }, f)
+        try:
+            while slot is None:
+                time.sleep(2)
+                slot, fd = try_acquire()
+        finally:
+            try:
+                os.remove(wait_file)
+            except OSError:
+                pass
+        print(f"[heavy] got slot {slot}", file=sys.stderr)
+
+    with open(claim_path(slot), "w") as f:
+        json.dump({
+            "pid": os.getpid(),
+            "cwd": os.getcwd(),
+            "command": " ".join(args),
+            "session": os.environ.get("OPENCODE_SESSION_ID"),
+            "started": datetime.now(timezone.utc).isoformat(),
+            "started_epoch": time.time(),
+        }, f)
+
+    # The child inherits the locked fd, so the slot stays claimed until the
+    # whole process tree exits, even if this wrapper is killed.
+    proc = subprocess.Popen(
+        args,
+        pass_fds=(fd,),
+        env={**os.environ, "HEAVY_ACTIVE": "1"},
+        preexec_fn=lambda: os.nice(NICE),
+    )
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _f: proc.send_signal(s))
+    code = proc.wait()
+    try:
+        os.remove(claim_path(slot))
+    except OSError:
+        pass
+    return code if code >= 0 else 128 - code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

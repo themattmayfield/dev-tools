@@ -1,0 +1,42 @@
+#!/bin/zsh
+# Report Docker Compose stacks that look abandoned. Report-only: never stops anything.
+#   idle  = no file in the stack's folder changed in STACK_IDLE_HOURS (default 3)
+#   gone  = the stack's folder (worktree) no longer exists
+# Writes ~/.cache/stack-sweep/last.txt and sends a macOS notification when something is found.
+
+IDLE_HOURS=${STACK_IDLE_HOURS:-3}
+OUT_DIR=~/.cache/stack-sweep
+mkdir -p $OUT_DIR
+REPORT=$OUT_DIR/last.txt
+
+if ! docker info >/dev/null 2>&1; then
+  echo "$(date '+%F %T') docker not running; nothing to check" | tee $REPORT
+  exit 0
+fi
+
+found=()
+while IFS=$'\t' read -r project dir; do
+  [[ -z $project ]] && continue
+  count=$(docker ps -q --filter "label=com.docker.compose.project=$project" | wc -l | tr -d ' ')
+  if [[ ! -d $dir ]]; then
+    found+=("GONE  $project ($count containers) · folder deleted: $dir")
+  elif [[ -z $(find $dir \( -name node_modules -o -name .git -o -name target -o -name .venv \) -prune -o -type f -mmin -$((IDLE_HOURS * 60)) -print -quit 2>/dev/null) ]]; then
+    found+=("IDLE  $project ($count containers) · no changes in ${IDLE_HOURS}h: $dir")
+  fi
+done < <(docker ps --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
+
+{
+  echo "$(date '+%F %T') stack sweep (report-only)"
+  if (( ${#found} == 0 )); then
+    echo "no idle stacks"
+  else
+    printf '%s\n' "${found[@]}"
+    echo
+    echo "stop one with: docker compose -p <project> stop"
+  fi
+} | tee $REPORT
+
+if (( ${#found} > 0 )); then
+  osascript -e "display notification \"${#found} idle Docker stack(s). See ~/.cache/stack-sweep/last.txt\" with title \"Stack sweep\"" >/dev/null 2>&1
+fi
+exit 0
